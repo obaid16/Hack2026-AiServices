@@ -10,10 +10,15 @@ def test_internal_endpoints_reject_missing_or_invalid_token():
     app = create_app()
     client = TestClient(app)
 
-    # /internal/health is diagnostic only and reports auth configured
+    # /internal/health is diagnostic only and reports auth and OpenAI enablement without leaking secrets
     health = client.get("/internal/health")
     assert health.status_code == 200
-    assert health.json()["internalAuthConfigured"] is True
+    health_json = health.json()
+    assert health_json["internalAuthConfigured"] is True
+    assert "openaiEnabled" in health_json
+    assert "enabled" in health_json["providers"]["llm"]
+    assert "INTERNAL_SERVICE_TOKEN" not in str(health_json)
+    assert "OPENAI_API_KEY" not in str(health_json)
 
     # /internal/providers and /internal/process-document require valid token
     r_missing = client.get("/internal/providers")

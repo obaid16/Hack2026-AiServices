@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     OCR_TIMEOUT_SECONDS: float = Field(default=60.0, gt=0)
     LLM_TIMEOUT_SECONDS: float = Field(default=60.0, gt=0)
 
+    OPENAI_ENABLED: bool = True
     OPENAI_API_KEY: str = ""
     OPENAI_MODEL: str = "gpt-4o-mini"
     MAX_ASSISTANT_CONTEXT_CHARS: int = Field(default=24_000, ge=2000, le=100_000)
@@ -51,7 +52,7 @@ class Settings(BaseSettings):
 
     @property
     def openai_configured(self) -> bool:
-        return bool(self.OPENAI_API_KEY.strip())
+        return bool(self.OPENAI_ENABLED and self.OPENAI_API_KEY.strip())
 
     @property
     def azure_ocr_configured(self) -> bool:
