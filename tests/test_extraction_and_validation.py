@@ -119,24 +119,29 @@ def test_deterministic_validation_catches_missing_ambiguous_hallucinated_and_mat
 
 @pytest.mark.asyncio
 async def test_openai_extractor_rejects_invalid_structured_json(monkeypatch):
-    cfg = Settings(OPENAI_API_KEY="sk-test-invalid-json")
+    from app.providers.llm.openai_client import ExportMateOpenAIClient, set_openai_client_override
+
+    cfg = Settings(OPENAI_ENABLED=True, OPENAI_API_KEY="sk-test-invalid-json")
     provider = OpenAIExtractorProvider(cfg)
 
-    class FakeCompletions:
+    class FakeResponses:
         async def create(self, **kwargs):
             return SimpleNamespace(
-                choices=[SimpleNamespace(message=SimpleNamespace(content="{not-valid-json"))],
-                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+                output_text="{not-valid-json",
+                usage=SimpleNamespace(input_tokens=10, output_tokens=5, total_tokens=15),
             )
 
-    class FakeAsyncOpenAI:
-        def __init__(self, **kwargs):
-            self.chat = SimpleNamespace(completions=FakeCompletions())
-
-    monkeypatch.setattr("app.providers.llm.openai_extractor.AsyncOpenAI", FakeAsyncOpenAI)
-
-    with pytest.raises(AIServiceError) as exc:
-        await provider.extract_structured_fields(
-            [OCRPage(pageNumber=1, text="Sample PO")], "PURCHASE_ORDER"
+    try:
+        set_openai_client_override(
+            ExportMateOpenAIClient(
+                settings=cfg,
+                async_sdk_client=SimpleNamespace(responses=FakeResponses()),
+            )
         )
-    assert exc.value.code == "INVALID_AI_STRUCTURED_OUTPUT"
+        with pytest.raises(AIServiceError) as exc:
+            await provider.extract_structured_fields(
+                [OCRPage(pageNumber=1, text="Sample PO")], "PURCHASE_ORDER"
+            )
+        assert exc.value.code == "INVALID_AI_STRUCTURED_OUTPUT"
+    finally:
+        set_openai_client_override(None)

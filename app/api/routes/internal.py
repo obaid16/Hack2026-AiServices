@@ -17,6 +17,22 @@ from app.services.export_intelligence_service import (
     recommend_hs_codes_ai,
     summarize_market_intelligence,
 )
+from app.services.document_analyzer_service import (
+    DocumentAnalyzeRequest,
+    analyze_documents_ai,
+)
+from app.services.hs_code_assistant_service import (
+    HSSuggestRequest,
+    suggest_hs_codes_ai,
+)
+from app.services.compliance_checker_service import (
+    ComplianceCheckRequest,
+    check_export_compliance_ai,
+)
+from app.services.export_insights_service import (
+    ExportInsightsRequest,
+    generate_export_insights_ai,
+)
 
 router = APIRouter(prefix="/internal", tags=["Internal AI"])
 
@@ -31,6 +47,7 @@ async def internal_health():
         "service": "exportmate-ai-service",
         "environment": settings.APP_ENV,
         "internalAuthConfigured": bool(settings.INTERNAL_SERVICE_TOKEN.strip()),
+        "openaiEnabled": settings.OPENAI_ENABLED,
         "providers": {
             "ocr": {
                 "active": ocr.name,
@@ -38,6 +55,7 @@ async def internal_health():
             },
             "llm": {
                 "active": llm.name,
+                "enabled": settings.OPENAI_ENABLED,
                 "model": llm.model_name,
                 "configured": llm.is_configured(),
             },
@@ -50,6 +68,7 @@ async def list_providers():
     settings = get_settings()
     return {
         "success": True,
+        "openaiEnabled": settings.OPENAI_ENABLED,
         "ocr": {
             "selected": settings.OCR_PROVIDER,
             "local": {"configured": True, "note": "Digital PDF/CSV text only; no scanned OCR"},
@@ -58,6 +77,7 @@ async def list_providers():
         },
         "llm": {
             "selected": "openai",
+            "enabled": settings.OPENAI_ENABLED,
             "model": settings.OPENAI_MODEL,
             "configured": settings.openai_configured,
         },
@@ -136,6 +156,46 @@ async def internal_summarize_market(payload: SummarizeMarketRequest):
 )
 async def internal_assistant_query(payload: AssistantQueryRequest):
     return await answer_assistant_query(payload, get_settings())
+
+
+@router.post(
+    "/ai/chat",
+    dependencies=[Depends(verify_internal_service_token)],
+)
+async def internal_ai_chat(payload: AssistantQueryRequest):
+    return await answer_assistant_query(payload, get_settings())
+
+
+@router.post(
+    "/ai/documents/analyze",
+    dependencies=[Depends(verify_internal_service_token)],
+)
+async def internal_analyze_documents(payload: DocumentAnalyzeRequest):
+    return await analyze_documents_ai(payload, get_settings())
+
+
+@router.post(
+    "/ai/hs-code/suggest",
+    dependencies=[Depends(verify_internal_service_token)],
+)
+async def internal_ai_hs_code_suggest(payload: HSSuggestRequest):
+    return await suggest_hs_codes_ai(payload, get_settings())
+
+
+@router.post(
+    "/ai/compliance/check",
+    dependencies=[Depends(verify_internal_service_token)],
+)
+async def internal_ai_compliance_check(payload: ComplianceCheckRequest):
+    return await check_export_compliance_ai(payload, get_settings())
+
+
+@router.post(
+    "/ai/insights",
+    dependencies=[Depends(verify_internal_service_token)],
+)
+async def internal_ai_insights(payload: ExportInsightsRequest):
+    return await generate_export_insights_ai(payload, get_settings())
 
 
 @router.post(
