@@ -4,7 +4,7 @@ from app.config import Settings, get_settings
 from app.core.errors import AIServiceError
 from app.prompts.document_extraction import SYSTEM_PROMPT, build_extraction_user_prompt
 from app.providers.llm.base import LLMExtractorProvider
-from app.providers.llm.openai_client import get_openai_client
+from app.providers.llm.openai_client import _strip_markdown_code_fences, get_openai_client
 from app.schemas.extraction import RawAIExtractionResponse
 from app.schemas.processing import OCRPage
 
@@ -58,11 +58,12 @@ class OpenAIExtractorProvider(LLMExtractorProvider):
 
     @property
     def name(self) -> str:
-        return "openai"
+        active = self.settings.active_llm_provider
+        return active if active != "none" else "openai"
 
     @property
     def model_name(self) -> str:
-        return self.settings.OPENAI_MODEL
+        return self.settings.active_llm_model
 
     def is_configured(self) -> bool:
         return self.settings.openai_configured
@@ -76,11 +77,7 @@ class OpenAIExtractorProvider(LLMExtractorProvider):
             raise AIServiceError(
                 status_code=503,
                 code="AI_PROVIDER_NOT_CONFIGURED",
-                message=(
-                    "OpenAI integration is disabled (OPENAI_ENABLED=false)"
-                    if not self.settings.OPENAI_ENABLED
-                    else "OPENAI_API_KEY is not configured"
-                ),
+                message="AI LLM provider is not configured (set OPENAI_API_KEY or GEMINI_API_KEY)",
             )
 
         user_prompt = build_extraction_user_prompt(pages, document_category_hint)
@@ -99,7 +96,7 @@ class OpenAIExtractorProvider(LLMExtractorProvider):
         )
 
         try:
-            parsed = RawAIExtractionResponse.model_validate_json(result.text or "")
+            parsed = RawAIExtractionResponse.model_validate_json(_strip_markdown_code_fences(result.text or ""))
         except ValidationError as exc:
             raise AIServiceError(
                 status_code=502,
@@ -113,6 +110,6 @@ class OpenAIExtractorProvider(LLMExtractorProvider):
             "outputTokens": result.output_tokens,
             "pagesProcessed": len(pages),
             "model": result.model,
-            "provider": self.name,
+            "provider": result.provider or self.name,
         }
         return parsed, usage_metrics

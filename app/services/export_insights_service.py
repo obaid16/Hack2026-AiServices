@@ -50,8 +50,8 @@ def _sanitize_text(text: Any) -> str:
 def _build_usage(result: OpenAIResult | None, settings: Settings, provider_used: str) -> dict[str, Any]:
     return {
         "provider": provider_used,
-        "model": (result.model if result is not None else settings.OPENAI_MODEL)
-        if provider_used == "openai"
+        "model": (result.model if result is not None else settings.active_llm_model)
+        if provider_used in ("openai", "gemini")
         else None,
         "inputTokens": result.input_tokens if result is not None else 0,
         "outputTokens": result.output_tokens if result is not None else 0,
@@ -201,9 +201,9 @@ async def generate_export_insights_ai(payload: ExportInsightsRequest, settings: 
                 temperature=0.1,
             )
             validated = LLMInsightsResponseSchema.model_validate(parsed_raw)
-            provider_used = "openai"
+            provider_used = res.provider or "openai"
             model_used = res.model
-            usage_metrics = _build_usage(res, settings, "openai")
+            usage_metrics = _build_usage(res, settings, provider_used)
 
             if validated.executiveSummary.strip():
                 executive_summary = validated.executiveSummary.strip()

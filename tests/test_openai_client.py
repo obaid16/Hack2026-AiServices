@@ -93,3 +93,78 @@ async def test_centralized_openai_client_maps_sdk_errors(exc_factory, expected_s
         await client.create_response(instructions="sys", user_input="hello")
     assert exc.value.status_code == expected_status
     assert exc.value.code == expected_code
+
+
+@pytest.mark.asyncio
+async def test_centralized_client_gemini_success_json_fence_and_errors():
+    captured_requests = []
+
+    class FakeHttpClient:
+        def __init__(self, handler):
+            self._handler = handler
+
+        async def post(self, url, *, headers=None, json=None, timeout=None):
+            captured_requests.append({"url": url, "headers": headers, "json": json, "timeout": timeout})
+            return self._handler()
+
+    def ok_handler():
+        return httpx.Response(
+            status_code=200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [{"text": '```json\n{"answer": "FOB transfers risk at ship rail"}\n```'}]
+                        }
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 32,
+                    "candidatesTokenCount": 14,
+                    "totalTokenCount": 46,
+                },
+                "modelVersion": "gemini-2.5-flash",
+                "responseId": "gem_1",
+            },
+            request=httpx.Request("POST", "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"),
+        )
+
+    cfg = Settings(
+        LLM_PROVIDER="auto",
+        OPENAI_ENABLED=True,
+        OPENAI_API_KEY="",
+        GEMINI_ENABLED=True,
+        GEMINI_API_KEY="gemini-test-key",
+        GEMINI_MODEL="gemini-2.5-flash",
+    )
+    assert cfg.active_llm_provider == "gemini"
+    assert cfg.openai_configured is True
+
+    client = ExportMateOpenAIClient(settings=cfg, async_http_client=FakeHttpClient(ok_handler))
+    parsed, result = await client.create_json_response(
+        instructions="Return export guidance JSON",
+        user_input="Explain FOB",
+        temperature=0.0,
+    )
+
+    assert parsed["answer"] == "FOB transfers risk at ship rail"
+    assert result.provider == "gemini"
+    assert result.model == "gemini-2.5-flash"
+    assert result.input_tokens == 32
+    assert result.output_tokens == 14
+    assert result.total_tokens == 46
+    assert captured_requests[0]["headers"]["x-goog-api-key"] == "gemini-test-key"
+    assert captured_requests[0]["json"]["generationConfig"]["responseMimeType"] == "application/json"
+
+    def auth_err_handler():
+        return httpx.Response(
+            status_code=401,
+            json={"error": {"message": "API key not valid"}},
+            request=httpx.Request("POST", "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"),
+        )
+
+    err_client = ExportMateOpenAIClient(settings=cfg, async_http_client=FakeHttpClient(auth_err_handler))
+    with pytest.raises(AIServiceError) as exc_auth:
+        await err_client.create_response(instructions="sys", user_input="hi")
+    assert exc_auth.value.status_code == 502
+    assert exc_auth.value.code == "AI_AUTH_ERROR"

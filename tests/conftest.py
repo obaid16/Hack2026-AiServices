@@ -8,6 +8,8 @@ os.environ["INTERNAL_SERVICE_TOKEN"] = "test-internal-service-token-secret"
 os.environ["ALLOWED_DOCUMENT_DOWNLOAD_ORIGINS"] = "http://127.0.0.1:5000,http://localhost:5000"
 os.environ["OCR_PROVIDER"] = "local"
 os.environ["OPENAI_API_KEY"] = ""
+os.environ["GEMINI_API_KEY"] = ""
+os.environ["LLM_PROVIDER"] = "auto"
 
 from app.config import get_settings
 from app.providers.llm.factory import set_llm_provider_override

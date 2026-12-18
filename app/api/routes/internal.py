@@ -47,7 +47,8 @@ async def internal_health():
         "service": "exportmate-ai-service",
         "environment": settings.APP_ENV,
         "internalAuthConfigured": bool(settings.INTERNAL_SERVICE_TOKEN.strip()),
-        "openaiEnabled": settings.OPENAI_ENABLED,
+        "openaiEnabled": settings.openai_only_configured or settings.OPENAI_ENABLED,
+        "geminiEnabled": settings.GEMINI_ENABLED,
         "providers": {
             "ocr": {
                 "active": ocr.name,
@@ -55,7 +56,7 @@ async def internal_health():
             },
             "llm": {
                 "active": llm.name,
-                "enabled": settings.OPENAI_ENABLED,
+                "enabled": settings.OPENAI_ENABLED or settings.GEMINI_ENABLED,
                 "model": llm.model_name,
                 "configured": llm.is_configured(),
             },
@@ -69,6 +70,7 @@ async def list_providers():
     return {
         "success": True,
         "openaiEnabled": settings.OPENAI_ENABLED,
+        "geminiEnabled": settings.GEMINI_ENABLED,
         "ocr": {
             "selected": settings.OCR_PROVIDER,
             "local": {"configured": True, "note": "Digital PDF/CSV text only; no scanned OCR"},
@@ -76,10 +78,20 @@ async def list_providers():
             "google": {"configured": settings.google_ocr_configured},
         },
         "llm": {
-            "selected": "openai",
-            "enabled": settings.OPENAI_ENABLED,
-            "model": settings.OPENAI_MODEL,
+            "selected": settings.active_llm_provider,
+            "enabled": settings.OPENAI_ENABLED or settings.GEMINI_ENABLED,
+            "model": settings.active_llm_model,
             "configured": settings.openai_configured,
+            "openai": {
+                "enabled": settings.OPENAI_ENABLED,
+                "model": settings.OPENAI_MODEL,
+                "configured": settings.openai_only_configured,
+            },
+            "gemini": {
+                "enabled": settings.GEMINI_ENABLED,
+                "model": settings.GEMINI_MODEL,
+                "configured": settings.gemini_configured,
+            },
         },
     }
 

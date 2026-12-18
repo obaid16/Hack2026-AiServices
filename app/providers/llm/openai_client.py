@@ -1,7 +1,10 @@
+import asyncio
 import json
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any
+import httpx
 from openai import (
     APITimeoutError,
     AsyncOpenAI,
@@ -25,6 +28,7 @@ class OpenAIResult:
     output_tokens: int
     total_tokens: int
     response_id: str | None = None
+    provider: str = "openai"
 
 
 def extract_response_text(response: Any) -> str:
@@ -65,10 +69,72 @@ def extract_usage_counts(response: Any) -> tuple[int, int, int]:
     return input_tokens, output_tokens, total_tokens
 
 
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+
+
+def _strip_markdown_code_fences(raw_text: str) -> str:
+    cleaned = (raw_text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json|JSON)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    return cleaned.strip()
+
+
+def _format_gemini_contents(user_input: str | list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if isinstance(user_input, str):
+        return [{"role": "user", "parts": [{"text": user_input}]}]
+    contents: list[dict[str, Any]] = []
+    for item in user_input:
+        if isinstance(item, dict):
+            role = "model" if item.get("role") in ("assistant", "model") else "user"
+            content = item.get("content")
+            if isinstance(content, str):
+                contents.append({"role": role, "parts": [{"text": content}]})
+            elif isinstance(content, list):
+                parts = []
+                for part in content:
+                    if isinstance(part, dict) and isinstance(part.get("text"), str):
+                        parts.append({"text": part["text"]})
+                    elif isinstance(part, str):
+                        parts.append({"text": part})
+                if parts:
+                    contents.append({"role": role, "parts": parts})
+    return contents or [{"role": "user", "parts": [{"text": json.dumps(user_input)}]}]
+
+
+def _classify_gemini_http_error(status_code: int, message: str = "") -> tuple[int, str, str, str]:
+    if status_code in (401, 403):
+        if status_code == 401 or "api key" in message.lower() or "unauthenticated" in message.lower():
+            return (
+                502,
+                "AI_AUTH_ERROR",
+                "gemini_auth_error",
+                "Gemini API authentication failed; verify GEMINI_API_KEY",
+            )
+        return (
+            502,
+            "AI_PERMISSION_DENIED",
+            "gemini_forbidden",
+            "Gemini API permission denied for configured project or model",
+        )
+    if status_code == 429:
+        return (
+            429,
+            "AI_RATE_LIMITED",
+            "gemini_rate_limited",
+            "Gemini API rate limit or quota exceeded",
+        )
+    if status_code in (408, 504):
+        return (504, "AI_PROVIDER_TIMEOUT", "gemini_timeout", "Gemini API request timed out")
+    return (502, "AI_PROVIDER_ERROR", "gemini_error", f"Gemini API error (HTTP {status_code})")
+
+
 def classify_openai_error(exc: Exception) -> tuple[int, str, str, str]:
-    """Map OpenAI SDK failures into consistent HTTP status, code, fallback reason, and safe message."""
+    """Map OpenAI/Gemini SDK & HTTP failures into consistent HTTP status, code, fallback reason, and safe message."""
     if isinstance(exc, APITimeoutError):
         return (504, "AI_PROVIDER_TIMEOUT", "openai_timeout", "OpenAI API request timed out")
+    if isinstance(exc, httpx.TimeoutException):
+        return (504, "AI_PROVIDER_TIMEOUT", "gemini_timeout", "AI provider request timed out")
     if isinstance(exc, AuthenticationError):
         return (
             502,
@@ -91,55 +157,75 @@ def classify_openai_error(exc: Exception) -> tuple[int, str, str, str]:
             "OpenAI API rate limit or quota exceeded",
         )
     if isinstance(exc, AIServiceError):
+        prefix = "gemini" if "gemini" in exc.message.lower() else "openai"
         reason = {
-            "AI_PROVIDER_TIMEOUT": "openai_timeout",
-            "AI_AUTH_ERROR": "openai_auth_error",
-            "AI_PERMISSION_DENIED": "openai_forbidden",
-            "AI_RATE_LIMITED": "openai_rate_limited",
-            "AI_PROVIDER_NOT_CONFIGURED": "openai_not_configured",
-        }.get(exc.code, "openai_error")
+            "AI_PROVIDER_TIMEOUT": f"{prefix}_timeout",
+            "AI_AUTH_ERROR": f"{prefix}_auth_error",
+            "AI_PERMISSION_DENIED": f"{prefix}_forbidden",
+            "AI_RATE_LIMITED": f"{prefix}_rate_limited",
+            "AI_PROVIDER_NOT_CONFIGURED": f"{prefix}_not_configured",
+        }.get(exc.code, f"{prefix}_error")
         return (exc.status_code, exc.code, reason, exc.message)
 
-    return (502, "AI_PROVIDER_ERROR", "openai_error", f"OpenAI API error: {type(exc).__name__}")
+    return (502, "AI_PROVIDER_ERROR", "ai_provider_error", f"AI provider error: {type(exc).__name__}")
 
 
 class ExportMateOpenAIClient:
-    """Centralized OpenAI Responses API client with timeouts, bounded retries, and safe errors."""
+    """Centralized LLM client supporting OpenAI Responses API and Google Gemini generateContent with timeouts, bounded retries, and safe errors."""
 
     def __init__(
         self,
         settings: Settings | None = None,
         async_sdk_client: AsyncOpenAI | None = None,
         sync_sdk_client: OpenAI | None = None,
+        async_http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self._async_sdk = async_sdk_client
         self._sync_sdk = sync_sdk_client
+        self._async_http = async_http_client
+
+    @property
+    def active_provider(self) -> str:
+        if self._async_sdk is not None and self.settings.OPENAI_ENABLED:
+            return "openai"
+        return self.settings.active_llm_provider
 
     @property
     def enabled(self) -> bool:
-        return bool(self.settings.OPENAI_ENABLED)
+        return bool(self.settings.OPENAI_ENABLED or self.settings.GEMINI_ENABLED)
 
     @property
     def configured(self) -> bool:
-        return bool(self.settings.openai_configured)
+        return self.active_provider != "none"
 
-    def _assert_configured(self) -> None:
-        if not self.settings.OPENAI_ENABLED:
+    def _assert_configured(self) -> str:
+        provider = self.active_provider
+        if provider == "none":
+            if self.settings.LLM_PROVIDER == "gemini" or (
+                not self.settings.OPENAI_ENABLED and not self.settings.gemini_configured
+            ):
+                msg = (
+                    "AI provider is disabled"
+                    if not self.settings.OPENAI_ENABLED and not self.settings.GEMINI_ENABLED
+                    else "AI API key is not configured (set OPENAI_API_KEY or GEMINI_API_KEY)"
+                )
+            else:
+                msg = "OPENAI_API_KEY / GEMINI_API_KEY is not configured"
             raise AIServiceError(
                 status_code=503,
                 code="AI_PROVIDER_NOT_CONFIGURED",
-                message="OpenAI integration is disabled (OPENAI_ENABLED=false)",
+                message=msg,
             )
-        if not self.settings.OPENAI_API_KEY.strip():
+        return provider
+
+    def _get_async_sdk(self) -> AsyncOpenAI:
+        if not self.settings.openai_only_configured and self._async_sdk is None:
             raise AIServiceError(
                 status_code=503,
                 code="AI_PROVIDER_NOT_CONFIGURED",
                 message="OPENAI_API_KEY is not configured",
             )
-
-    def _get_async_sdk(self) -> AsyncOpenAI:
-        self._assert_configured()
         if self._async_sdk is None:
             self._async_sdk = AsyncOpenAI(
                 api_key=self.settings.OPENAI_API_KEY,
@@ -149,7 +235,12 @@ class ExportMateOpenAIClient:
         return self._async_sdk
 
     def get_sync_sdk(self) -> OpenAI:
-        self._assert_configured()
+        if not self.settings.openai_only_configured and self._sync_sdk is None:
+            raise AIServiceError(
+                status_code=503,
+                code="AI_PROVIDER_NOT_CONFIGURED",
+                message="OPENAI_API_KEY is not configured",
+            )
         if self._sync_sdk is None:
             self._sync_sdk = OpenAI(
                 api_key=self.settings.OPENAI_API_KEY,
@@ -157,6 +248,151 @@ class ExportMateOpenAIClient:
                 max_retries=2,
             )
         return self._sync_sdk
+
+    async def _create_gemini_response(
+        self,
+        *,
+        instructions: str,
+        user_input: str | list[dict[str, Any]],
+        temperature: float = 0.1,
+        text_format: dict[str, Any] | None = None,
+        model: str | None = None,
+    ) -> OpenAIResult:
+        target_model = (model or self.settings.GEMINI_MODEL or "gemini-2.5-flash").strip()
+        fallback_model = (getattr(self.settings, "GEMINI_FALLBACK_MODEL", "") or "").strip()
+        models_to_try = [target_model]
+        if fallback_model and fallback_model != target_model:
+            models_to_try.append(fallback_model)
+
+        effective_instructions = instructions or ""
+        generation_config: dict[str, Any] = {"temperature": temperature}
+
+        if text_format is not None:
+            fmt_type = text_format.get("type")
+            if fmt_type in ("json_object", "json_schema"):
+                generation_config["responseMimeType"] = "application/json"
+            if fmt_type == "json_schema" and isinstance(text_format.get("schema"), dict):
+                schema_str = json.dumps(text_format["schema"])
+                effective_instructions = (
+                    f"{effective_instructions}\n\n"
+                    f"Respond strictly with valid JSON matching this schema: {schema_str}"
+                ).strip()
+
+        body: dict[str, Any] = {
+            "contents": _format_gemini_contents(user_input),
+            "generationConfig": generation_config,
+        }
+        if effective_instructions.strip():
+            body["systemInstruction"] = {"parts": [{"text": effective_instructions.strip()}]}
+
+        headers = {
+            "x-goog-api-key": self.settings.GEMINI_API_KEY.strip(),
+            "Content-Type": "application/json",
+        }
+
+        last_exc: Exception | None = None
+        response: httpx.Response | None = None
+        active_model = target_model
+
+        for model_idx, candidate_model in enumerate(models_to_try):
+            active_model = candidate_model
+            url = f"{GEMINI_BASE_URL}/models/{candidate_model}:generateContent"
+            max_attempts = 2 if model_idx == 0 else 1
+
+            for attempt in range(max_attempts):
+                try:
+                    if self._async_http is not None:
+                        response = await self._async_http.post(
+                            url,
+                            headers=headers,
+                            json=body,
+                            timeout=self.settings.LLM_TIMEOUT_SECONDS,
+                        )
+                    else:
+                        async with httpx.AsyncClient(timeout=self.settings.LLM_TIMEOUT_SECONDS) as client:
+                            response = await client.post(url, headers=headers, json=body)
+                except (httpx.TimeoutException, httpx.TransportError) as exc:
+                    last_exc = exc
+                    response = None
+                    if attempt < max_attempts - 1:
+                        await asyncio.sleep(0.35 * (attempt + 1))
+                        continue
+                    if model_idx < len(models_to_try) - 1:
+                        break
+                    status_code, code, reason, safe_msg = classify_openai_error(exc)
+                    logger.warning("Gemini API transport failure [%s/%s] model=%s", code, reason, candidate_model)
+                    raise AIServiceError(status_code=status_code, code=code, message=safe_msg) from exc
+
+                if response.status_code in (429, 500, 502, 503, 504) and attempt < max_attempts - 1:
+                    await asyncio.sleep(0.4 * (attempt + 1))
+                    continue
+                break
+
+            if response is not None and response.status_code < 400:
+                break
+            if response is not None and response.status_code in (429, 500, 502, 503, 504) and model_idx < len(models_to_try) - 1:
+                logger.info("Gemini model %s returned %s; trying fallback model %s", candidate_model, response.status_code, models_to_try[model_idx + 1])
+                continue
+            break
+
+        if response is None:
+            status_code, code, reason, safe_msg = classify_openai_error(last_exc or RuntimeError("Gemini transport error"))
+            raise AIServiceError(status_code=status_code, code=code, message=safe_msg) from last_exc
+
+        if response.status_code >= 400:
+            err_msg = ""
+            try:
+                err_payload = response.json()
+                err_msg = str((err_payload.get("error") or {}).get("message") or "")
+            except Exception:
+                err_msg = ""
+            status_code, code, reason, safe_msg = _classify_gemini_http_error(
+                response.status_code, err_msg
+            )
+            logger.warning(
+                "Gemini API HTTP failure status=%s [%s/%s] model=%s",
+                response.status_code,
+                code,
+                reason,
+                active_model,
+            )
+            raise AIServiceError(status_code=status_code, code=code, message=safe_msg) from last_exc
+
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise AIServiceError(
+                status_code=502,
+                code="INVALID_AI_STRUCTURED_OUTPUT",
+                message="Gemini API returned invalid JSON payload",
+            ) from exc
+
+        chunks: list[str] = []
+        for cand in data.get("candidates") or []:
+            content = cand.get("content") or {}
+            for part in content.get("parts") or []:
+                txt = part.get("text")
+                if isinstance(txt, str) and txt:
+                    chunks.append(txt)
+        text = "\n".join(chunks).strip()
+
+        usage_meta = data.get("usageMetadata") or {}
+        input_tokens = int(usage_meta.get("promptTokenCount") or 0)
+        output_tokens = int(
+            (usage_meta.get("candidatesTokenCount") or 0)
+            + (usage_meta.get("thoughtsTokenCount") or 0)
+        )
+        total_tokens = int(usage_meta.get("totalTokenCount") or (input_tokens + output_tokens))
+
+        return OpenAIResult(
+            text=text,
+            model=str(data.get("modelVersion") or active_model),
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            total_tokens=total_tokens,
+            response_id=data.get("responseId"),
+            provider="gemini",
+        )
 
     async def create_response(
         self,
@@ -167,7 +403,17 @@ class ExportMateOpenAIClient:
         text_format: dict[str, Any] | None = None,
         model: str | None = None,
     ) -> OpenAIResult:
-        """Calls the official OpenAI Responses API and returns normalized text + token usage."""
+        """Calls the active LLM provider (OpenAI Responses API or Google Gemini) and returns normalized text + token usage."""
+        provider = self._assert_configured()
+        if provider == "gemini":
+            return await self._create_gemini_response(
+                instructions=instructions,
+                user_input=user_input,
+                temperature=temperature,
+                text_format=text_format,
+                model=model,
+            )
+
         sdk = self._get_async_sdk()
         target_model = (model or self.settings.OPENAI_MODEL or "gpt-4o-mini").strip()
 
@@ -201,6 +447,7 @@ class ExportMateOpenAIClient:
             output_tokens=output_tokens,
             total_tokens=total_tokens,
             response_id=getattr(response, "id", None),
+            provider="openai",
         )
 
     async def create_json_response(
@@ -212,7 +459,7 @@ class ExportMateOpenAIClient:
         json_schema: dict[str, Any] | None = None,
         model: str | None = None,
     ) -> tuple[dict[str, Any], OpenAIResult]:
-        """Calls the Responses API enforcing JSON output and parses the payload safely."""
+        """Calls the active LLM enforcing JSON output and parses the payload safely."""
         if json_schema is not None:
             text_format = {
                 "type": "json_schema",
@@ -232,7 +479,7 @@ class ExportMateOpenAIClient:
         )
 
         try:
-            parsed = json.loads(result.text or "{}")
+            parsed = json.loads(_strip_markdown_code_fences(result.text or "{}"))
         except json.JSONDecodeError as exc:
             raise AIServiceError(
                 status_code=502,

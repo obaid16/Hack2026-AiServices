@@ -25,9 +25,14 @@ class Settings(BaseSettings):
     OCR_TIMEOUT_SECONDS: float = Field(default=60.0, gt=0)
     LLM_TIMEOUT_SECONDS: float = Field(default=60.0, gt=0)
 
+    LLM_PROVIDER: Literal["auto", "openai", "gemini"] = "auto"
     OPENAI_ENABLED: bool = True
     OPENAI_API_KEY: str = ""
     OPENAI_MODEL: str = "gpt-4o-mini"
+    GEMINI_ENABLED: bool = True
+    GEMINI_API_KEY: str = ""
+    GEMINI_MODEL: str = "gemini-2.5-flash"
+    GEMINI_FALLBACK_MODEL: str = "gemini-2.5-flash-lite"
     MAX_ASSISTANT_CONTEXT_CHARS: int = Field(default=24_000, ge=2000, le=100_000)
 
     OCR_PROVIDER: Literal["local", "azure", "google"] = "local"
@@ -51,8 +56,34 @@ class Settings(BaseSettings):
         ]
 
     @property
-    def openai_configured(self) -> bool:
+    def openai_only_configured(self) -> bool:
         return bool(self.OPENAI_ENABLED and self.OPENAI_API_KEY.strip())
+
+    @property
+    def gemini_configured(self) -> bool:
+        return bool(self.GEMINI_ENABLED and self.GEMINI_API_KEY.strip())
+
+    @property
+    def active_llm_provider(self) -> Literal["openai", "gemini", "none"]:
+        if self.LLM_PROVIDER == "gemini":
+            return "gemini" if self.gemini_configured else "none"
+        if self.LLM_PROVIDER == "openai":
+            return "openai" if self.openai_only_configured else "none"
+        if self.openai_only_configured:
+            return "openai"
+        if self.gemini_configured:
+            return "gemini"
+        return "none"
+
+    @property
+    def active_llm_model(self) -> str:
+        if self.active_llm_provider == "gemini":
+            return self.GEMINI_MODEL
+        return self.OPENAI_MODEL
+
+    @property
+    def openai_configured(self) -> bool:
+        return self.active_llm_provider != "none"
 
     @property
     def azure_ocr_configured(self) -> bool:

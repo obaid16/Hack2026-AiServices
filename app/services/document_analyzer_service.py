@@ -375,8 +375,8 @@ async def analyze_documents_ai(
                         doc_in.documentCategory,
                     )
                     detected_type_str = raw_ai.detectedDocumentType.value
-                    ai_provider_used = "openai"
-                    model_used = llm_usage.get("model") or settings.OPENAI_MODEL
+                    ai_provider_used = str(llm_usage.get("provider") or llm_provider.name or "openai")
+                    model_used = llm_usage.get("model") or settings.active_llm_model
                     fallback_used = False
                     llm_tokens["input"] += int(llm_usage.get("inputTokens", 0) or 0)
                     llm_tokens["output"] += int(llm_usage.get("outputTokens", 0) or 0)
@@ -719,7 +719,7 @@ async def analyze_documents_ai(
                                 "requiresHumanReview": True,
                             }
                         )
-            ai_provider_used = "openai"
+            ai_provider_used = res.provider or "openai"
             model_used = res.model
             fallback_used = False
             llm_tokens["input"] += res.input_tokens
