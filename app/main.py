@@ -1,6 +1,6 @@
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from app.api.routes.internal import router as internal_router
+from app.api.routes.internal import internal_health, router as internal_router
 from app.config import get_settings
 from app.core.errors import AIServiceError
 from app.core.logging import configure_logging
@@ -50,6 +50,20 @@ def create_app() -> FastAPI:
                 },
             },
         )
+
+    @app.get("/")
+    async def root_status():
+        return {
+            "success": True,
+            "service": "exportmate-ai-service",
+            "status": "running",
+            "environment": settings.APP_ENV,
+            "healthEndpoint": "/internal/health",
+        }
+
+    @app.get("/health")
+    async def convenience_health():
+        return await internal_health()
 
     app.include_router(internal_router)
     return app

@@ -10,6 +10,16 @@ def test_internal_endpoints_reject_missing_or_invalid_token():
     app = create_app()
     client = TestClient(app)
 
+    # Root / and /health return safe non-secret service metadata
+    root_res = client.get("/")
+    assert root_res.status_code == 200
+    assert root_res.json()["service"] == "exportmate-ai-service"
+    assert root_res.json()["status"] == "running"
+
+    conv_health = client.get("/health")
+    assert conv_health.status_code == 200
+    assert conv_health.json()["service"] == "exportmate-ai-service"
+
     # /internal/health is diagnostic only and reports auth and OpenAI enablement without leaking secrets
     health = client.get("/internal/health")
     assert health.status_code == 200
