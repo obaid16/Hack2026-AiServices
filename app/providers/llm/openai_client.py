@@ -3,7 +3,8 @@ import json
 import logging
 import re
 from dataclasses import dataclass
-from typing import Any
+from datetime import datetime, timezone
+from typing import Any, AsyncIterator
 import httpx
 from openai import (
     APITimeoutError,
@@ -29,6 +30,7 @@ class OpenAIResult:
     total_tokens: int
     response_id: str | None = None
     provider: str = "openai"
+    web_sources: tuple[dict[str, str], ...] = ()
 
 
 def extract_response_text(response: Any) -> str:
@@ -170,6 +172,32 @@ def classify_openai_error(exc: Exception) -> tuple[int, str, str, str]:
     return (502, "AI_PROVIDER_ERROR", "ai_provider_error", f"AI provider error: {type(exc).__name__}")
 
 
+def _extract_gemini_grounding_sources(data: dict[str, Any]) -> tuple[dict[str, str], ...]:
+    """Extract verified web grounding sources (title + https URL + retrieval timestamp) from Gemini metadata."""
+    retrieved_at = datetime.now(timezone.utc).isoformat()
+    seen_urls: set[str] = set()
+    sources: list[dict[str, str]] = []
+    for cand in data.get("candidates") or []:
+        meta = cand.get("groundingMetadata") or {}
+        for chunk in meta.get("groundingChunks") or []:
+            web = chunk.get("web") or {}
+            uri = str(web.get("uri") or "").strip()
+            title = str(web.get("title") or "").strip()
+            if not uri.startswith(("https://", "http://")) or uri in seen_urls:
+                continue
+            seen_urls.add(uri)
+            sources.append(
+                {
+                    "title": title or uri,
+                    "sourceName": title or "Web Source",
+                    "url": uri,
+                    "retrievedAt": retrieved_at,
+                    "kind": "WEB_GROUNDING",
+                }
+            )
+    return tuple(sources[:10])
+
+
 class ExportMateOpenAIClient:
     """Centralized LLM client supporting OpenAI Responses API and Google Gemini generateContent with timeouts, bounded retries, and safe errors."""
 
@@ -257,6 +285,7 @@ class ExportMateOpenAIClient:
         temperature: float = 0.1,
         text_format: dict[str, Any] | None = None,
         model: str | None = None,
+        enable_web_search: bool = False,
     ) -> OpenAIResult:
         target_model = (model or self.settings.GEMINI_MODEL or "gemini-2.5-flash").strip()
         fallback_model = (getattr(self.settings, "GEMINI_FALLBACK_MODEL", "") or "").strip()
@@ -267,7 +296,7 @@ class ExportMateOpenAIClient:
         effective_instructions = instructions or ""
         generation_config: dict[str, Any] = {"temperature": temperature}
 
-        if text_format is not None:
+        if text_format is not None and not enable_web_search:
             fmt_type = text_format.get("type")
             if fmt_type in ("json_object", "json_schema"):
                 generation_config["responseMimeType"] = "application/json"
@@ -282,6 +311,8 @@ class ExportMateOpenAIClient:
             "contents": _format_gemini_contents(user_input),
             "generationConfig": generation_config,
         }
+        if enable_web_search:
+            body["tools"] = [{"google_search": {}}]
         if effective_instructions.strip():
             body["systemInstruction"] = {"parts": [{"text": effective_instructions.strip()}]}
 
@@ -322,6 +353,21 @@ class ExportMateOpenAIClient:
                     status_code, code, reason, safe_msg = classify_openai_error(exc)
                     logger.warning("Gemini API transport failure [%s/%s] model=%s", code, reason, candidate_model)
                     raise AIServiceError(status_code=status_code, code=code, message=safe_msg) from exc
+
+                # If google_search grounding tool isn't enabled on this key/model, retry cleanly without tools
+                if response.status_code in (400, 403, 404) and enable_web_search and "tools" in body:
+                    logger.info("Gemini google_search tool rejected (%s); retrying without grounding", response.status_code)
+                    body_no_tools = {k: v for k, v in body.items() if k != "tools"}
+                    if text_format is not None:
+                        fmt_type = text_format.get("type")
+                        if fmt_type in ("json_object", "json_schema"):
+                            body_no_tools["generationConfig"] = {
+                                **body_no_tools.get("generationConfig", {}),
+                                "responseMimeType": "application/json",
+                            }
+                    body = body_no_tools
+                    enable_web_search = False
+                    continue
 
                 if response.status_code in (429, 500, 502, 503, 504) and attempt < max_attempts - 1:
                     await asyncio.sleep(0.4 * (attempt + 1))
@@ -383,6 +429,7 @@ class ExportMateOpenAIClient:
             + (usage_meta.get("thoughtsTokenCount") or 0)
         )
         total_tokens = int(usage_meta.get("totalTokenCount") or (input_tokens + output_tokens))
+        web_sources = _extract_gemini_grounding_sources(data)
 
         return OpenAIResult(
             text=text,
@@ -392,7 +439,160 @@ class ExportMateOpenAIClient:
             total_tokens=total_tokens,
             response_id=data.get("responseId"),
             provider="gemini",
+            web_sources=web_sources,
         )
+
+    async def stream_gemini_response(
+        self,
+        *,
+        instructions: str,
+        user_input: str | list[dict[str, Any]],
+        temperature: float = 0.2,
+        model: str | None = None,
+        enable_web_search: bool = False,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Streams incremental text chunks and final usage/source metadata from Gemini SSE."""
+        provider = self._assert_configured()
+        if provider != "gemini":
+            res = await self.create_response(
+                instructions=instructions,
+                user_input=user_input,
+                temperature=temperature,
+                model=model,
+            )
+            if res.text:
+                yield {"type": "delta", "text": res.text}
+            yield {"type": "done", "result": res}
+            return
+
+        target_model = (model or self.settings.GEMINI_MODEL or "gemini-2.5-flash").strip()
+        fallback_model = (getattr(self.settings, "GEMINI_FALLBACK_MODEL", "") or "").strip()
+        models_to_try = [target_model]
+        if fallback_model and fallback_model != target_model:
+            models_to_try.append(fallback_model)
+
+        body: dict[str, Any] = {
+            "contents": _format_gemini_contents(user_input),
+            "generationConfig": {"temperature": temperature},
+        }
+        if enable_web_search:
+            body["tools"] = [{"google_search": {}}]
+        if (instructions or "").strip():
+            body["systemInstruction"] = {"parts": [{"text": instructions.strip()}]}
+
+        headers = {
+            "x-goog-api-key": self.settings.GEMINI_API_KEY.strip(),
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+        }
+
+        last_exc: Exception | None = None
+        for model_idx, candidate_model in enumerate(models_to_try):
+            url = f"{GEMINI_BASE_URL}/models/{candidate_model}:streamGenerateContent?alt=sse"
+            accumulated: list[str] = []
+            web_sources: list[dict[str, str]] = []
+            seen_urls: set[str] = set()
+            model_version = candidate_model
+            input_tokens = 0
+            output_tokens = 0
+            total_tokens = 0
+            response_id: str | None = None
+            streamed_any = False
+
+            try:
+                async with httpx.AsyncClient(timeout=self.settings.LLM_TIMEOUT_SECONDS) as client:
+                    async with client.stream("POST", url, headers=headers, json=body) as resp:
+                        if resp.status_code in (400, 403, 404) and enable_web_search and "tools" in body:
+                            body = {k: v for k, v in body.items() if k != "tools"}
+                            enable_web_search = False
+                            async with client.stream("POST", url, headers=headers, json=body) as resp_retry:
+                                resp_obj = resp_retry
+                                if resp_obj.status_code >= 400:
+                                    status_code, code, _r, safe_msg = _classify_gemini_http_error(resp_obj.status_code)
+                                    raise AIServiceError(status_code=status_code, code=code, message=safe_msg)
+                                async for line in resp_obj.aiter_lines():
+                                    if not line or not line.startswith("data:"):
+                                        continue
+                                    raw_json = line[5:].strip()
+                                    if not raw_json or raw_json == "[DONE]":
+                                        continue
+                                    try:
+                                        chunk = json.loads(raw_json)
+                                    except json.JSONDecodeError:
+                                        continue
+                                    model_version = str(chunk.get("modelVersion") or model_version)
+                                    response_id = chunk.get("responseId") or response_id
+                                    for cand in chunk.get("candidates") or []:
+                                        for part in (cand.get("content") or {}).get("parts") or []:
+                                            txt = part.get("text")
+                                            if isinstance(txt, str) and txt:
+                                                streamed_any = True
+                                                accumulated.append(txt)
+                                                yield {"type": "delta", "text": txt}
+                                    usage_meta = chunk.get("usageMetadata") or {}
+                                    if usage_meta:
+                                        input_tokens = int(usage_meta.get("promptTokenCount") or input_tokens)
+                                        output_tokens = int((usage_meta.get("candidatesTokenCount") or 0) + (usage_meta.get("thoughtsTokenCount") or 0)) or output_tokens
+                                        total_tokens = int(usage_meta.get("totalTokenCount") or (input_tokens + output_tokens))
+                        elif resp.status_code in (429, 500, 502, 503, 504) and model_idx < len(models_to_try) - 1:
+                            logger.info("Gemini stream model %s returned %s; trying fallback %s", candidate_model, resp.status_code, models_to_try[model_idx + 1])
+                            continue
+                        elif resp.status_code >= 400:
+                            status_code, code, _r, safe_msg = _classify_gemini_http_error(resp.status_code)
+                            raise AIServiceError(status_code=status_code, code=code, message=safe_msg)
+                        else:
+                            async for line in resp.aiter_lines():
+                                if not line or not line.startswith("data:"):
+                                    continue
+                                raw_json = line[5:].strip()
+                                if not raw_json or raw_json == "[DONE]":
+                                    continue
+                                try:
+                                    chunk = json.loads(raw_json)
+                                except json.JSONDecodeError:
+                                    continue
+                                model_version = str(chunk.get("modelVersion") or model_version)
+                                response_id = chunk.get("responseId") or response_id
+                                for cand in chunk.get("candidates") or []:
+                                    for part in (cand.get("content") or {}).get("parts") or []:
+                                        txt = part.get("text")
+                                        if isinstance(txt, str) and txt:
+                                            streamed_any = True
+                                            accumulated.append(txt)
+                                            yield {"type": "delta", "text": txt}
+                                for src in _extract_gemini_grounding_sources(chunk):
+                                    if src["url"] not in seen_urls:
+                                        seen_urls.add(src["url"])
+                                        web_sources.append(src)
+                                usage_meta = chunk.get("usageMetadata") or {}
+                                if usage_meta:
+                                    input_tokens = int(usage_meta.get("promptTokenCount") or input_tokens)
+                                    output_tokens = int((usage_meta.get("candidatesTokenCount") or 0) + (usage_meta.get("thoughtsTokenCount") or 0)) or output_tokens
+                                    total_tokens = int(usage_meta.get("totalTokenCount") or (input_tokens + output_tokens))
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_exc = exc
+                if not streamed_any and model_idx < len(models_to_try) - 1:
+                    continue
+                status_code, code, _r, safe_msg = classify_openai_error(exc)
+                raise AIServiceError(status_code=status_code, code=code, message=safe_msg) from exc
+
+            yield {
+                "type": "done",
+                "result": OpenAIResult(
+                    text="".join(accumulated).strip(),
+                    model=model_version,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    total_tokens=total_tokens,
+                    response_id=response_id,
+                    provider="gemini",
+                    web_sources=tuple(web_sources),
+                ),
+            }
+            return
+
+        status_code, code, _r, safe_msg = classify_openai_error(last_exc or RuntimeError("Gemini stream failed"))
+        raise AIServiceError(status_code=status_code, code=code, message=safe_msg) from last_exc
 
     async def create_response(
         self,
@@ -402,6 +602,7 @@ class ExportMateOpenAIClient:
         temperature: float = 0.1,
         text_format: dict[str, Any] | None = None,
         model: str | None = None,
+        enable_web_search: bool = False,
     ) -> OpenAIResult:
         """Calls the active LLM provider (OpenAI Responses API or Google Gemini) and returns normalized text + token usage."""
         provider = self._assert_configured()
@@ -412,6 +613,7 @@ class ExportMateOpenAIClient:
                 temperature=temperature,
                 text_format=text_format,
                 model=model,
+                enable_web_search=enable_web_search,
             )
 
         sdk = self._get_async_sdk()

@@ -1,4 +1,6 @@
+import json
 from fastapi import APIRouter, Depends
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from typing import Any, List, Optional
 from app.config import get_settings
@@ -9,12 +11,15 @@ from app.schemas.processing import ProcessDocumentRequest, ProcessDocumentRespon
 from app.services.pipeline_service import process_document_pipeline
 from app.services.export_intelligence_service import (
     AssistantQueryRequest,
+    CsvPlanRequest,
     EmailClassifyRequest,
     HSRecommendRequest,
     SummarizeMarketRequest,
     answer_assistant_query,
     classify_email_content,
+    plan_csv_analysis_ai,
     recommend_hs_codes_ai,
+    stream_assistant_query,
     summarize_market_intelligence,
 )
 from app.services.document_analyzer_service import (
@@ -176,6 +181,38 @@ async def internal_assistant_query(payload: AssistantQueryRequest):
 )
 async def internal_ai_chat(payload: AssistantQueryRequest):
     return await answer_assistant_query(payload, get_settings())
+
+
+@router.post(
+    "/ai/chat/stream",
+    dependencies=[Depends(verify_internal_service_token)],
+)
+async def internal_ai_chat_stream(payload: AssistantQueryRequest):
+    settings = get_settings()
+
+    async def event_gen():
+        async for ev in stream_assistant_query(payload, settings):
+            event_name = ev.get("event", "message")
+            data_str = json.dumps(ev.get("data", {}))
+            yield f"event: {event_name}\ndata: {data_str}\n\n"
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.post(
+    "/ai/csv/plan",
+    dependencies=[Depends(verify_internal_service_token)],
+)
+async def internal_ai_csv_plan(payload: CsvPlanRequest):
+    return await plan_csv_analysis_ai(payload, get_settings())
 
 
 @router.post(
